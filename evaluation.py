@@ -460,3 +460,222 @@ if __name__ == "__main__":
         run_zero_shot=False
     )
     
+
+# =====================================================================================
+# AVALIAÇÃO DA POLÍTICA INTERPRETÁVEL CONTÍNUA (SILVER estendido)
+# -------------------------------------------------------------------------------------
+# NOVO: nada acima foi alterado. InterpretableContinuousPolicy (utils.py) implementa
+# predict() no formato do SB3, então PolicyEvaluator.evaluate_policy já funciona com ela.
+#
+#  1) evaluate_original_vs_interpretable: recompensa (retorno por episódio) das duas políticas.
+#  2) run_scaling_study / estimate_scaling_exponent: COMPLEXIDADE DE TEMPO do processo de gerar
+#     a política (pi_C, Shapley, regiões, baricentros, fronteiras) em função de N, F, A e K.
+#     O tempo de uma execução real é registrado com StageTimer (utils.py) no notebook.
+# =====================================================================================
+def evaluate_original_vs_interpretable(
+    original_model,
+    interpretable_policy,
+    vec_env: VecEnv,
+    n_episodes: int = 20,
+    seed: Optional[int] = None,
+    deterministic: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Avalia a política original (SB3) e a interpretável no mesmo ambiente vetorizado.
+
+    vec_env : ambiente já normalizado (VecNormalize), na mesma escala usada para ajustar as fronteiras.
+              Se for VecNormalize, é colocado em training=False e norm_reward=False (estatísticas
+              congeladas e retornos reais), e os retornos vêm do Monitor, em unidades originais.
+    seed    : se informado, reinicia a semente do ambiente antes de cada política.
+    Retorna {'original': {...}, 'interpretable': {...}}; cada um com 'returns' (por episódio), 'lengths',
+    'mean', 'std', 'min', 'max' e 'reward_per_step' (retorno total / passos totais).
+    """
+    if isinstance(vec_env, VecNormalize):
+        vec_env.training = False
+        vec_env.norm_reward = False
+
+    evaluator = PolicyEvaluator()
+    results = {}
+    for name, policy in (('original', original_model), ('interpretable', interpretable_policy)):
+        if seed is not None:
+            vec_env.seed(seed)
+        returns, lengths = evaluator.evaluate_policy(
+            policy, vec_env, n_eval_episodes=n_episodes, deterministic=deterministic,
+            return_episode_rewards=True, warn=False,
+        )
+        returns, lengths = np.asarray(returns, dtype=float), np.asarray(lengths, dtype=int)
+        results[name] = {
+            'returns': returns,
+            'lengths': lengths,
+            'mean': float(returns.mean()),
+            'std': float(returns.std()),
+            'min': float(returns.min()),
+            'max': float(returns.max()),
+            'reward_per_step': float(returns.sum() / max(lengths.sum(), 1)),
+        }
+    return results
+
+
+def summarize_evaluation(results: Dict[str, Dict[str, Any]]):
+    """Tabela (pandas) com a recompensa das políticas avaliadas por evaluate_original_vs_interpretable."""
+    import pandas as pd
+    rows = {}
+    for name, r in results.items():
+        rows[name] = {
+            'retorno médio': r['mean'], 'retorno desvio': r['std'], 'retorno mín': r['min'], 'retorno máx': r['max'],
+            'recompensa/passo': r['reward_per_step'], 'passos/episódio': r['lengths'].mean(),
+        }
+    return pd.DataFrame(rows).T
+
+
+# -------------------------------------------------------------------------------------
+# Complexidade de tempo do processo de geração da política
+# -------------------------------------------------------------------------------------
+# Cada execução usa um cache sintético (make_synthetic_cache) com política gaussiana suave e estados
+# arredondados, então mede o custo do ALGORITMO (agrupar/misturar pi_C, Shapley, k-means, baricentros,
+# fronteiras) sem depender de ambiente nem de rede treinada. O forward da rede real (feito uma vez,
+# O(M * parâmetros)) e a amostragem de estados (O(S) passos do ambiente) não entram aqui; no notebook
+# eles são cronometrados na execução real.
+SCALING_BASE = {'n_states': 2000, 'n_features': 8, 'action_dim': 2, 'n_regions': 9}
+SCALING_SWEEPS = {
+    'n_states': [500, 1000, 2000, 4000, 8000],
+    'n_features': [4, 5, 6, 7, 8, 9, 10],
+    'n_regions': [2, 4, 6, 9, 12, 16],
+    'action_dim': [1, 2, 3, 4],
+}
+
+
+def time_silver_generation(config: Dict[str, Any], boundary_method: str = 'svm', n_boundary: int = 100,
+                           seed: int = 0) -> Dict[str, float]:
+    """
+    Gera uma política para a configuração {'n_states', 'n_features', 'action_dim', 'n_regions'} e devolve o
+    tempo (s) de cada etapa: 'pi_C', 'Shapley', 'regiões', 'baricentros', 'fronteiras' (+ subetapas) e 'total'.
+    """
+    from utils import StageTimer, make_synthetic_cache, get_all_pi_C_from_cache, \
+        shapley_vectors_continuous, fit_silver_continuous
+    from shapley import ContinuousShapley
+
+    cache = make_synthetic_cache(config['n_states'], config['n_features'], config['action_dim'], seed=seed)
+    n = len(cache['explain'])
+    train_idx = np.random.default_rng(seed).permutation(n)[: int(0.8 * n)]
+
+    timer = StageTimer()
+    with timer.stage('pi_C'):
+        pi_Cs = get_all_pi_C_from_cache(cache, timer)
+    with timer.stage('Shapley'):
+        result = ContinuousShapley(cache['explain']).run(pi_Cs)
+    points = shapley_vectors_continuous(result)
+    fit_silver_continuous(cache['explain'], points, cache['mu_exp'], cache['sd_exp'], train_idx,
+                          n_regions=config['n_regions'], boundary_method=boundary_method, n_boundary=n_boundary,
+                          random_state=seed, verbose=False, timer=timer)
+
+    out = dict(timer.times)
+    out['total'] = timer.total()
+    return out
+
+
+def run_scaling_study(base_config: Optional[Dict[str, Any]] = None, sweeps: Optional[Dict[str, List[int]]] = None,
+                      repeats: int = 1, boundary_method: str = 'svm', n_boundary: int = 100,
+                      verbose: bool = True) -> Dict[str, List[Dict[str, float]]]:
+    """
+    Varre uma variável por vez (as demais ficam em base_config) e mede o tempo de geração da política.
+    Retorna {variável: [linha por valor/repetição com a variável, 'repeat' e o tempo de cada etapa]}.
+    """
+    base = dict(SCALING_BASE if base_config is None else base_config)
+    sweeps = SCALING_SWEEPS if sweeps is None else sweeps
+    study = {}
+    for variable, values in sweeps.items():
+        rows = []
+        for value in values:
+            config = {**base, variable: value}
+            for r in range(repeats):
+                times = time_silver_generation(config, boundary_method=boundary_method, n_boundary=n_boundary, seed=r)
+                rows.append({variable: value, 'repeat': r, **times})
+            if verbose:
+                print(f"{variable:12s} = {value:>6}: total = {np.median([x['total'] for x in rows[-repeats:]]):8.2f} s")
+        study[variable] = rows
+    return study
+
+
+def estimate_scaling_exponent(rows: List[Dict[str, float]], variable: str, stage: str = 'total',
+                              model: str = 'power') -> Dict[str, float]:
+    """
+    Ajusta o crescimento do tempo de `stage` com `variable` (mediana das repetições, regressão em escala log).
+
+    model='power'       : tempo ~ c * x^b          -> 'exponent' = b  (b ~ 1 linear, b ~ 2 quadrático)
+    model='exponential' : tempo ~ c * g^x          -> 'growth' = g (fator de crescimento por unidade de x;
+                                                      g ~ 2 é o 2^F esperado do Shapley exato)
+    Retorna também 'r2' do ajuste. Valores muito pequenos de tempo (< 1 ms) têm ruído dominante.
+    """
+    xs = sorted({r[variable] for r in rows})
+    ys = np.array([np.median([r[stage] for r in rows if r[variable] == x]) for x in xs], dtype=float)
+    xs = np.asarray(xs, dtype=float)
+    log_y = np.log(np.maximum(ys, 1e-9))
+    x_fit = np.log(xs) if model == 'power' else xs
+    slope, intercept = np.polyfit(x_fit, log_y, 1)
+    pred = slope * x_fit + intercept
+    r2 = 1.0 - np.sum((log_y - pred) ** 2) / max(np.sum((log_y - log_y.mean()) ** 2), 1e-12)
+    if model == 'power':
+        return {'exponent': float(slope), 'r2': float(r2)}
+    if model == 'exponential':
+        return {'growth': float(np.exp(slope)), 'r2': float(r2)}
+    raise ValueError("model deve ser 'power' ou 'exponential'.")
+
+
+# -------------------------------------------------------------------------------------
+# Comparação dos três ambientes: LunarLander discreto, discretizado e contínuo
+# -------------------------------------------------------------------------------------
+def evaluate_silver_experiment(exp: Dict[str, Any], n_episodes: int = 20, seed: Optional[int] = None,
+                               tolerance_std_mult: float = 1.0, tolerance_abs: float = 0.25) -> Dict[str, Any]:
+    """
+    Avalia UM experimento gerado por utils.generate_silver_policy (qualquer dos três ambientes):
+      'report'   : fidelidade nos estados de teste (erro de ação, tolerância, Wasserstein), no espaço de ação
+                   (principal, lateral). Com ações discretas (vetores 0/±1, desvio 0), a fidelidade por
+                   tolerância (eps < 1) é exatamente a acurácia de ação do artigo.
+      'accuracy' / 'majority' : acurácia de ação e a referência "sempre a ação mais frequente" (só discretos).
+      'rollouts' : retorno por episódio do agente original e da política interpretável (recompensa obtida).
+    """
+    from utils import continuous_fidelity_report
+
+    policy, test, train, states = exp['policy'], exp['test_idx'], exp['train_idx'], exp['states']
+    report = continuous_fidelity_report(
+        policy, states[test], exp['reference_actions'][test], exp['policy_means'][test], exp['policy_stds'][test],
+        tolerance_std_mult=tolerance_std_mult, tolerance_abs=tolerance_abs, baseline=exp['baseline'])
+    out = {'report': report}
+
+    if exp['is_discrete']:
+        predicted, _ = policy.predict(states[test])
+        out['accuracy'] = float(np.mean(predicted == exp['rl_actions'][test]))
+        majority = np.bincount(exp['rl_actions'][train], minlength=policy.n_regions).argmax()
+        out['majority'] = float(np.mean(exp['rl_actions'][test] == majority))
+
+    out['rollouts'] = evaluate_original_vs_interpretable(exp['model'], policy, exp['vec_env'],
+                                                         n_episodes=n_episodes, seed=seed)
+    return out
+
+
+def summarize_environments(experiments: Dict[str, Dict[str, Any]], evaluations: Dict[str, Dict[str, Any]],
+                           names: Optional[Dict[str, str]] = None, algorithm: str = ''):
+    """
+    Tabela (pandas) comparando os ambientes: nº de regiões/ações, fidelidade, recompensa (original x
+    interpretável) e tempo de geração da política.
+    """
+    import pandas as pd
+    names = names or {}
+    rows = {}
+    for kind, exp in experiments.items():
+        ev, rep, roll = evaluations[kind], evaluations[kind]['report'], evaluations[kind]['rollouts']
+        orig, interp = roll['original'], roll['interpretable']
+        rows[names.get(kind, kind)] = {
+            'algoritmo': algorithm,
+            'regiões/ações (K)': exp['policy'].n_regions,
+            'fidelidade por tolerância (conjunto)': rep['tolerance_abs']['joint'],
+            'acurácia de ação (discretos)': ev.get('accuracy', np.nan),
+            'RMSE de ação (média)': float(rep['action_error']['rmse'].mean()),
+            'skill W2 (média)': float(rep['wasserstein']['skill'].mean()),
+            'retorno original (média)': orig['mean'], 'retorno original (desvio)': orig['std'],
+            'retorno interpretável (média)': interp['mean'], 'retorno interpretável (desvio)': interp['std'],
+            'retorno interp./original': interp['mean'] / orig['mean'] if orig['mean'] != 0 else np.nan,
+            'tempo de geração (s)': exp['timer'].total(),
+        }
+    return pd.DataFrame(rows).T
